@@ -1,128 +1,115 @@
-#include <zephyr/kernel.h>             // Funções básicas do Zephyr (ex: k_msleep, k_thread, etc.)
-#include <zephyr/device.h>             // API para obter e utilizar dispositivos do sistema
-#include <zephyr/drivers/gpio.h>       // API para controle de pinos de entrada/saída (GPIO)
-#include <zephyr/drivers/uart.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <pwm_z42.h>
+#include <zephyr.h>
+#include <stdint.h>
 
-// Define o valor do registrador MOD do TPM para configurar o período do PWM
-#define TPM_MODULE 1000         // Define a frequência do PWM fpwm = (TPM_CLK / (TPM_MODULE * PS))
-// Valores de duty cycle correspondentes a diferentes larguras de pulso
-// Duty cycle dos LEDs
-#define RED_BASE    (100)   // vermelho 100%
-#define GREEN_BASE (35) // verde 36%
+/*==========================
+  Registradores do SIM
+===========================*/
+#define SIM_SCGC5   (*((volatile uint32_t *)0x40048038))
+#define SIM_SCGC6   (*((volatile uint32_t *)0x4004803C))
 
+/*==========================
+  Registradores das PORTAS
+===========================*/
+#define PORTB_PCR19 (*((volatile uint32_t *)0x4004A04C)) // LED Verde
+#define PORTD_PCR1  (*((volatile uint32_t *)0x4004C004)) // LED Azul
+#define PORTE_PCR20 (*((volatile uint32_t *)0x4004D050)) // Entrada Analógica
 
-uint16_t duty_red;         
-uint16_t duty_green;   
-uint16_t duty_blue;
+/*==========================
+  GPIOB (LED Verde)
+===========================*/
+#define GPIOB_PDDR  (*((volatile uint32_t *)0x400FF054))
+#define GPIOB_PSOR  (*((volatile uint32_t *)0x400FF044))
+#define GPIOB_PCOR  (*((volatile uint32_t *)0x400FF048))
 
+/*==========================
+  GPIOD (LED Azul)
+===========================*/
+#define GPIOD_PDDR  (*((volatile uint32_t *)0x400FF0D4))
+#define GPIOD_PSOR  (*((volatile uint32_t *)0x400FF0C4))
+#define GPIOD_PCOR  (*((volatile uint32_t *)0x400FF0C8))
 
-// Obtém automaticamente a UART configurada no Device Tree como console,
-// permitindo comunicação entre o monitor serial do PC e a placa
-const struct device *uart_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
+/*==========================
+  ADC0
+===========================*/
+#define ADC0_SC1A   (*((volatile uint32_t *)0x4003B000))
+#define ADC0_CFG1   (*((volatile uint32_t *)0x4003B008))
+#define ADC0_SC2    (*((volatile uint32_t *)0x4003B020))
+#define ADC0_RA     (*((volatile uint32_t *)0x4003B010))
 
-//cria função de leitura de integer
-int ler_int_uart(void)
+#define LED_GREEN 19
+#define LED_BLUE   1
+
+#define ADC_MAX 4095
+
+void main(void)
 {
-    char buffer[4]; // aceita 0 até 100(999)
-    int i = 0; //serve como contador
-    unsigned char c; //caracter de valor c
+    uint32_t adc_value;
 
-    while(1) //cria um loop infinito para tempo infinito de espera de entrada
-    {
-        if(uart_poll_in(uart_dev, &c) == 0) //se conseguir ler um caractere entra nessa caso
-        {
-            // Se recebeu número, guarda no buffer
-            if(c >= '0' && c <= '9')
-            {
-                if(i < 3) //garante que não vai estourar tamanho do buffer
-                {
-                    buffer[i] = c;
-                    i++;
-                    uart_poll_out(uart_dev, c); // mostra o que foi digitado
-                }
-            }
+    /* Habilita clock das portas B, D e E */
+    SIM_SCGC5 |= (1 << 10);   // PORTB
+    SIM_SCGC5 |= (1 << 12);   // PORTD
+    SIM_SCGC5 |= (1 << 13);   // PORTE
 
-            // Se recebeu Enter e já tem algo digitado, encerra
-            if((c == '\r' || c == '\n') && i > 0)
-            {
-                break;
-            }
-        }
+    /* Habilita clock do ADC0 */
+    SIM_SCGC6 |= (1 << 27);
 
-        k_msleep(10);
-    }
+    /* Configura PTB19 como GPIO */
+    PORTB_PCR19 &= ~(0x7 << 8);
+    PORTB_PCR19 |=  (0x1 << 8);
 
-    buffer[i] = '\0'; //colocar fator null no final para finalizar o string
+    /* Configura PTD1 como GPIO */
+    PORTD_PCR1 &= ~(0x7 << 8);
+    PORTD_PCR1 |=  (0x1 << 8);
 
-    return atoi(buffer);
-}
+    /* Configura PTE20 como entrada analógica */
+    PORTE_PCR20 &= ~(0x7 << 8);
 
+    /* Configura LEDs como saída */
+    GPIOB_PDDR |= (1 << LED_GREEN);
+    GPIOD_PDDR |= (1 << LED_BLUE);
 
+    /* Apaga os LEDs inicialmente (active low) */
+    GPIOB_PSOR = (1 << LED_GREEN);
+    GPIOD_PSOR = (1 << LED_BLUE);
 
-
-int intensidade;
-
-uint16_t calcula_duty(uint16_t base, int intensidade)
-{
-    uint16_t brilho;
-
-    // Mantém a proporção da cor e aplica a intensidade geral
-    brilho = (TPM_MODULE * base * intensidade) / (100 * 100);
-
-    // Inverte porque o LED da FRDM-KL25Z é active low
-    return TPM_MODULE - brilho;
-}
-
-
-
-int main(void)
-{
-    // Inicializa TPM2
-    pwm_tpm_Init(TPM2, TPM_OSCERCLK, TPM_MODULE, TPM_CLK, PS_128, EDGE_PWM);
-    // Inicializa TPM3
-    pwm_tpm_Init(TPM0, TPM_OSCERCLK, TPM_MODULE, TPM_CLK, PS_128, EDGE_PWM);
-
-    /*
-      FRDM-KL25Z RGB LED:
-      PTB18 → Vermelho
-      PTB19 → Verde
-      PTD1  → Azul
+    /* Configuração do ADC
+       MODE = 10 -> 12 bits
+       ADICLK = 00 -> Bus Clock
+       ADIV = 00 -> Divide por 1
     */
+    ADC0_CFG1 = 0x0C;
 
-    // Inicializa canais PWM
-    pwm_tpm_Ch_Init(TPM2,0,TPM_PWM_H,GPIOB,18); // Vermelho
-    pwm_tpm_Ch_Init(TPM2,1,TPM_PWM_H,GPIOB,19); // Verde
-    pwm_tpm_Ch_Init(TPM0,1,TPM_PWM_H,GPIOD,1);  // Azul
+    /* Software Trigger */
+    ADC0_SC2 = 0x00;
 
-
-    while(1)
+    while (1)
     {
-        printf("\r\nDigite intensidade (0-100): ");
+        /* Inicia conversão no canal ADC0_SE0 */
+        ADC0_SC1A = 0;
 
-        intensidade = ler_int_uart();
+        /* Espera a conversão terminar (COCO = bit 7) */
+        while ((ADC0_SC1A & (1 << 7)) == 0);
 
-    // Limites
-        if(intensidade < 0)
-            intensidade = 0;
+        /* Lê o resultado */
+        adc_value = ADC0_RA;
 
-        if(intensidade > 100)
-            intensidade = 100;
-        
-
-        duty_red   = calcula_duty(RED_BASE, intensidade);
-        duty_green = calcula_duty(GREEN_BASE, intensidade);
-        duty_blue  = TPM_MODULE;
-        pwm_tpm_CnV(TPM2,0,duty_red);
-        pwm_tpm_CnV(TPM2,1,duty_green);
-        pwm_tpm_CnV(TPM0,1,duty_blue);
-
-
-        printf("\r\nIntensidade aplicada: %d%%\r\n", intensidade);
-    
+        if (adc_value > 3700)
+        {
+            /* Próximo de 3,3 V */
+            GPIOD_PCOR = (1 << LED_BLUE);   // Acende azul
+            GPIOB_PSOR = (1 << LED_GREEN);  // Apaga verde
+        }
+        else if (adc_value < 400)
+        {
+            /* Próximo de 0 V */
+            GPIOB_PCOR = (1 << LED_GREEN);  // Acende verde
+            GPIOD_PSOR = (1 << LED_BLUE);   // Apaga azul
+        }
+        else
+        {
+            /* Faixa intermediária */
+            GPIOB_PSOR = (1 << LED_GREEN);
+            GPIOD_PSOR = (1 << LED_BLUE);
+        }
     }
-
-    return 0;
 }
